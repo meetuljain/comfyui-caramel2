@@ -1,0 +1,30 @@
+[project]
+name = "comfyui-caramel2"
+authors = [{ name = "Meetul Jain", email = "meetul@meetul.com" }]
+version = "0.1.0"
+description = "Local Caramel-2 text to speech for ComfyUI on NVIDIA CUDA, Apple Silicon and CPU."
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+classifiers = [
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+]
+dependencies = [
+    "pyloudnorm>=0.2.0",
+    "tokenizers>=0.20",
+    "safetensors>=0.4.2",
+    "numpy>=1.25",
+    "scipy>=1.11",
+    "mlx==0.32.5 ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.urls]
+Repository = "https://github.com/meetuljain/comfyui-caramel2"
+
+[tool.comfy]
+DisplayName = "Caramel-2 Speech"
+includes = [
+    "example_workflows/Caramel-2 Text to Speech.json",
+    "example_workflows/Caramel-2 Text to Speech.jpg",
+]

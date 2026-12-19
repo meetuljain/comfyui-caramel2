@@ -1,0 +1,7 @@
+# Install into ComfyUI's Python environment. Keep its existing PyTorch build.
+pyloudnorm>=0.2.0
+tokenizers>=0.20
+safetensors>=0.4.2
+numpy>=1.25
+scipy>=1.11
+mlx==0.32.5 ; sys_platform == "darwin" and platform_machine == "arm64"

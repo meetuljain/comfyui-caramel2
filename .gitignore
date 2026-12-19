@@ -1,0 +1,46 @@
+# Local credentials and configuration
+.env
+.env.*
+*.key
+*.pem
+secrets.*
+credentials.*
+
+# Python and editor files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.idea/
+.vscode/
+*.swp
+*.log
+.DS_Store
+Thumbs.db
+
+# Model files, transfers and generated audio
+models/
+weights/
+downloads/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.part
+*.incomplete
+*.tmp
+output/
+outputs/
+generations/
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.opus
