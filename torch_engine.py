@@ -10,6 +10,7 @@ direct checkpoint loading, cancellation and in-memory waveform output.
 """
 
 import json
+import logging
 import math
 from pathlib import Path
 
@@ -49,7 +50,9 @@ class RotaryTable:
     def slice(self, length, offset=0):
         return self.cos[offset:offset + length], self.sin[offset:offset + length]
 
-    def at(self, pos: int):
+    def at(self, pos: int | torch.Tensor):
+        if isinstance(pos, torch.Tensor):
+            return self.cos.index_select(0, pos)[None, None], self.sin.index_select(0, pos)[None, None]
         return self.cos[pos][None, None, None, :], self.sin[pos][None, None, None, :]
 
 
@@ -107,13 +110,17 @@ class Attention(nn.Module):
         out = self._sdpa(q, k, v, mask)
         return self.o_proj(out.transpose(1, 2).reshape(B, L, self.q_dim)), (k, v)
 
-    def step(self, x, rope, kc, vc, pos: int, mask):
+    def step(self, x, rope, kc, vc, pos: int | torch.Tensor, mask):
         B = x.shape[0]
         q, k, v = self._qkv(x, 1)
         if rope is not None:
             q, k = _apply_rope(q, k, *rope)
-        kc[:, :, pos] = k[:, :, 0]
-        vc[:, :, pos] = v[:, :, 0]
+        if isinstance(pos, torch.Tensor):
+            kc.index_copy_(2, pos, k)
+            vc.index_copy_(2, pos, v)
+        else:
+            kc[:, :, pos] = k[:, :, 0]
+            vc[:, :, pos] = v[:, :, 0]
         out = self._sdpa(q, kc, vc, mask)
         return self.o_proj(out.transpose(1, 2).reshape(B, 1, self.q_dim)), kc, vc
 
@@ -343,6 +350,46 @@ class CaramelVocoder:
         return x[0, :, 0].cpu().numpy().astype(np.float32)
 
 
+def _capture_patch(compute, inputs, prefix_len):
+    """Capture one patch against this batch's KV buffers and replay on the caller's stream."""
+    device = inputs[0].device
+    with torch.cuda.device(device):
+        caller = torch.cuda.current_stream()
+        side = torch.cuda.Stream()
+        buffers = tuple(t.clone() for t in inputs)
+        position = torch.full((1,), prefix_len, dtype=torch.long, device=device)
+        side.wait_stream(caller)
+        try:
+            with torch.cuda.stream(side):
+                # Warmup writes only the first free KV slot. The first replay overwrites it.
+                outputs = tuple(torch.empty_like(t) for t in compute(*buffers, position))
+                for output in outputs:
+                    output.record_stream(caller)
+                side.synchronize()
+                check_interrupt()
+
+                def capture_body():
+                    # All capture-local tensors must be released before capture ends.
+                    for dst, src in zip(outputs, compute(*buffers, position)):
+                        dst.copy_(src)
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=side):
+                    capture_body()
+        finally:
+            caller.wait_stream(side)
+
+    def replay(x, lm_h, res_h, prefix_cond, pos):
+        for dst, src in zip(buffers, (x, lm_h, res_h, prefix_cond)):
+            dst.copy_(src)
+        position.fill_(pos)
+        graph.replay()
+        # Keep each prediction for decoding. The other outputs are consumed before the next replay.
+        return outputs[0].clone(), *outputs[1:]
+
+    return replay
+
+
 class CaramelEngine:
     def __init__(self, weights_dir: Path, device: torch.device, dtype: torch.dtype):
         self.device = device
@@ -435,19 +482,43 @@ class CaramelEngine:
                                        generator=torch.Generator(device=self.device).manual_seed(int(seed) + k))
                            for k in range(b)], dim=1)
         dts, ws, t_embs, zero = self._get_schedule(steps, schedule)
-        seqs, done, finish_lens, runaway_cap = [[] for _ in range(b)], [False] * b, [], cap
-        for i in range(cap):
-            check_interrupt()
+
+        def compute(x, lm_h, res_h, prefix_cond, pos):
             mu = torch.cat([m.lm_to_dit_proj(lm_h), m.res_to_dit_proj(res_h)], dim=-1).reshape(b, 2, -1)
             both_mu = torch.cat([mu, torch.zeros_like(mu)], dim=0)
             cp = m.estimator.cond_proj(prefix_cond)
             both_cond = torch.cat([cp, cp], dim=0)
-            x = noise[i]
             for j in range(zero, steps):
-                check_interrupt()
+                if isinstance(pos, int):
+                    check_interrupt()
                 x = self._flow_step(x, both_mu, t_embs[j], both_cond, ws[j], dts[j], b)
-            pred = x
-            stop, lm_h, res_h = self._ar_step(lm_h, pred, prefix_len + i, bk, bv, rk, rv, cache_len)
+            return x, *self._ar_step(lm_h, x, pos, bk, bv, rk, rv, cache_len)
+
+        patch = compute
+        if self.device.type == "cuda" and torch.version.cuda:
+            check_interrupt()
+            try:
+                patch = _capture_patch(compute, (noise[0], lm_h, res_h, prefix_cond), prefix_len)
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except RuntimeError as exc:
+                # capture_end can raise a second exception while unwinding a failed capture.
+                cause = exc
+                while cause.__context__ is not None:
+                    cause = cause.__context__
+                if isinstance(cause, torch.cuda.OutOfMemoryError) or not isinstance(cause, RuntimeError):
+                    raise cause
+                reason = str(cause).split("\n", 1)[0]
+                if "out of memory" in reason.lower() or not any(
+                    term in reason.lower() for term in ("captur", "cuda graph", "cudagraph")
+                ):
+                    raise
+                logging.getLogger(__name__).warning("Caramel-2: using eager execution. %s", reason)
+
+        seqs, done, finish_lens, runaway_cap = [[] for _ in range(b)], [False] * b, [], cap
+        for i in range(cap):
+            check_interrupt()
+            pred, stop, lm_h, res_h = patch(noise[i], lm_h, res_h, prefix_cond, prefix_len + i)
             prefix_cond = pred
             stops = stop.tolist()
             for k in range(b):
